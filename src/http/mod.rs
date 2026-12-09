@@ -11,7 +11,7 @@ use crate::error::ZipstreamError;
 const DEFAULT_USER_AGENT: &str = concat!("zipstream/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
-const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 
 fn base_headers(extra: &HeaderMap) -> HeaderMap {
     let mut headers = extra.clone();
@@ -48,4 +48,45 @@ pub fn build_range_client(extra_headers: &HeaderMap, jobs: usize) -> Result<Clie
         .tcp_keepalive(Duration::from_secs(15))
         .build()
         .map_err(|e| ZipstreamError::Network(format!("failed to initialize Range HTTP client: {e}")))
+}
+
+/// Format a `reqwest::Error` with its root cause chain while stripping query strings
+/// so tokens/secrets in URLs are never printed to stderr.
+pub fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error;
+    let mut causes = Vec::new();
+    let mut cur: Option<&dyn Error> = err.source();
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !msg.is_empty() {
+            causes.push(msg);
+        }
+        cur = src.source();
+    }
+    if causes.is_empty() {
+        if err.is_timeout() {
+            "request timed out".to_string()
+        } else if err.is_connect() {
+            "connection failed".to_string()
+        } else {
+            "request failed".to_string()
+        }
+    } else {
+        causes.join(": ")
+    }
+}
+
+/// Returns true when `reqwest::Error` looks like a stale/closed pooled keep-alive socket
+/// encountered while sending a request (safe to retry immediately on a fresh connection).
+pub fn is_stale_connection_error(err: &reqwest::Error) -> bool {
+    if !err.is_request() && !err.is_connect() {
+        return false;
+    }
+    let detail = format_reqwest_error(err).to_ascii_lowercase();
+    detail.contains("closed before message completed")
+        || detail.contains("connection reset")
+        || detail.contains("broken pipe")
+        || detail.contains("incomplete message")
+        || detail.contains("unexpected eof")
+        || detail.contains("channel closed")
 }

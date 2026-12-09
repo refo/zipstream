@@ -7,6 +7,7 @@ use reqwest::{Client, Response, StatusCode};
 use tokio::sync::{Notify, watch};
 
 use crate::error::ZipstreamError;
+use crate::http::{format_reqwest_error, is_stale_connection_error};
 use crate::progress::Progress;
 
 const STEPDOWN_DEBOUNCE: Duration = Duration::from_secs(1);
@@ -295,6 +296,28 @@ pub async fn fetch_range_bytes_with_options(
     }
 }
 
+/// Send a GET Range request, transparently retrying once immediately (0ms) if the HTTP/1.1
+/// connection pool handed us a stale/closed keep-alive socket.
+async fn send_range_fresh(
+    client: &Client,
+    url: &str,
+    range_header: &str,
+    cancel: &watch::Receiver<bool>,
+) -> Result<Response, ZipstreamError> {
+    for retry_stale in 0..2 {
+        let res = tokio::select! {
+            r = client.get(url).header(RANGE, range_header).send() => r,
+            _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
+        };
+        match res {
+            Ok(resp) => return Ok(resp),
+            Err(e) if retry_stale == 0 && is_stale_connection_error(&e) => continue,
+            Err(e) => return Err(ZipstreamError::Network(format_reqwest_error(&e))),
+        }
+    }
+    unreachable!()
+}
+
 /// Open a single streaming `206 Partial Content` response for `[start, end_inclusive]`
 /// while holding a `RateSlotGuard` (returned alongside the response so the slot stays
 /// held for the duration of the stream!).
@@ -312,12 +335,7 @@ pub async fn open_range_stream_once(
     let slot = rate_gate.acquire_slot(cancel).await?;
 
     let range_header = format!("bytes={start}-{end_inclusive}");
-    let resp = tokio::select! {
-        r = client.get(url).header(RANGE, &range_header).send() => {
-            r.map_err(|e| ZipstreamError::Network(e.to_string()))?
-        }
-        _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
-    };
+    let resp = send_range_fresh(client, url, &range_header, cancel).await?;
     let resp = validate_range_response(resp)?;
     Ok((resp, slot))
 }
@@ -330,18 +348,12 @@ async fn try_fetch_once(
     progress: Option<&Arc<Progress>>,
     cancel: &watch::Receiver<bool>,
 ) -> Result<Bytes, ZipstreamError> {
-    let resp = tokio::select! {
-        r = client.get(url).header(RANGE, range_header).send() => {
-            r.map_err(|e| ZipstreamError::Network(e.to_string()))?
-        }
-        _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
-    };
-
+    let resp = send_range_fresh(client, url, range_header, cancel).await?;
     let mut resp = validate_range_response(resp)?;
     let mut buf = BytesMut::with_capacity(expected_len);
 
     while let Some(piece) = tokio::select! {
-        c = resp.chunk() => c.map_err(|e| ZipstreamError::Network(format!("range body read failed: {e}")))?,
+        c = resp.chunk() => c.map_err(|e| ZipstreamError::Network(format!("range body read failed: {}", format_reqwest_error(&e))))?,
         _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
     } {
         if piece.is_empty() {

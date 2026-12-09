@@ -3,6 +3,7 @@ use reqwest::{Client, Response, StatusCode};
 use tokio::sync::watch;
 
 use crate::error::ZipstreamError;
+use crate::http::format_reqwest_error;
 use crate::http::range::wait_cancelled;
 
 #[derive(Debug)]
@@ -40,7 +41,7 @@ pub async fn probe_url(
 
     let resp = tokio::select! {
         r = client.get(url).header(RANGE, "bytes=0-0").send() => {
-            r.map_err(|e| ZipstreamError::Network(e.to_string()))?
+            r.map_err(|e| ZipstreamError::Network(format_reqwest_error(&e)))?
         }
         _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
     };
@@ -100,7 +101,7 @@ async fn open_plain_stream(
     cancel: &watch::Receiver<bool>,
 ) -> Result<ProbeOutcome, ZipstreamError> {
     let resp = tokio::select! {
-        r = client.get(url).send() => r.map_err(|e| ZipstreamError::Network(e.to_string()))?,
+        r = client.get(url).send() => r.map_err(|e| ZipstreamError::Network(format_reqwest_error(&e)))?,
         _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
     };
 

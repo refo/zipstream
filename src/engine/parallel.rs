@@ -17,6 +17,7 @@ use crate::error::ZipstreamError;
 use crate::fs_util::{
     PartialFileTracker, apply_metadata, matches_existing_size, preallocate_file, write_all_at,
 };
+use crate::http::format_reqwest_error;
 use crate::http::range::{
     RateLimitGate, effective_max_retries, fetch_range_bytes, fetch_range_bytes_progress,
     fetch_range_bytes_with_options, is_retryable, open_range_stream_once, retry_delay,
@@ -880,7 +881,7 @@ async fn download_store_segment(
             let mut write_buf = Vec::with_capacity(WRITE_FLUSH_THRESHOLD);
 
             while let Some(piece) = tokio::select! {
-                c = resp.chunk() => c.map_err(|e| ZipstreamError::Network(e.to_string()))?,
+                c = resp.chunk() => c.map_err(|e| ZipstreamError::Network(format_reqwest_error(&e)))?,
                 _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
             } {
                 if piece.is_empty() {

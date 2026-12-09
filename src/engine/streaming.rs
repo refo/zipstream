@@ -12,6 +12,7 @@ use crate::error::ZipstreamError;
 use crate::fs_util::{
     PartialFileTracker, apply_metadata, hoist_single_dirs, matches_existing_size,
 };
+use crate::http::format_reqwest_error;
 use crate::http::range::wait_cancelled;
 use crate::path::{
     PathFilter, StripMode, WrapMode, allocate_wrapper_dir, first_component, is_bad_filename,
@@ -113,7 +114,9 @@ pub async fn run_pipelined_streaming(
                 }
                 Ok(None) => return,
                 Err(e) => {
-                    let _ = tx.send(Err(ZipstreamError::Network(e.to_string()))).await;
+                    let _ = tx
+                        .send(Err(ZipstreamError::Network(format_reqwest_error(&e))))
+                        .await;
                     return;
                 }
             }
