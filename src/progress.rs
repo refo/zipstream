@@ -288,21 +288,21 @@ impl Progress {
                 let pct = (downloaded.saturating_mul(100) / total).min(100);
                 let eta = if speed > 1.0 && downloaded < total {
                     let rem_secs = ((total - downloaded) as f64 / speed) as u64;
-                    format!(" | ETA {}", format_duration(rem_secs))
+                    format!(" {}", format_duration(rem_secs))
                 } else {
                     String::new()
                 };
                 format!(
-                    "  [{}] {pct}% | {}/{} | {}/s{eta} | ",
-                    st.mode_label,
+                    "  [{}] {pct}% {}/{} {}/s{eta} | ",
+                    short_mode(&st.mode_label),
                     format_bytes(downloaded),
                     format_bytes(total),
                     format_bytes(speed as u64),
                 )
             }
             _ => format!(
-                "  [{}] {} | {}/s | ",
-                st.mode_label,
+                "  [{}] {} {}/s | ",
+                short_mode(&st.mode_label),
                 format_bytes(downloaded),
                 format_bytes(speed as u64),
             ),
@@ -310,7 +310,7 @@ impl Progress {
 
         let remaining = max_width.saturating_sub(prefix.chars().count());
         let line = if remaining >= 8 && !st.current_file.is_empty() {
-            format!("{prefix}{}", truncate_name(&st.current_file, remaining))
+            format!("{prefix}{}", truncate_middle(&st.current_file, remaining))
         } else {
             prefix.trim_end_matches(" | ").to_string()
         };
@@ -366,15 +366,26 @@ fn format_duration(secs: u64) -> String {
     }
 }
 
-fn truncate_name(name: &str, max_chars: usize) -> &str {
-    if name.chars().count() <= max_chars {
-        return name;
+fn short_mode(label: &str) -> &str {
+    label.strip_prefix("parallel ").unwrap_or(label)
+}
+
+/// Truncate a filename in the middle with `...` so both the start and extension stay visible
+/// (e.g. `Night Visions...Renovation.mkv` instead of `ovation.mkv`).
+fn truncate_middle(name: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= max_chars {
+        return name.to_string();
     }
-    let skip = name.chars().count().saturating_sub(max_chars.saturating_sub(3));
-    let byte_idx = name
-        .char_indices()
-        .nth(skip)
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    &name[byte_idx..]
+    if max_chars <= 5 {
+        return chars[..max_chars].iter().collect();
+    }
+    let keep = max_chars - 3;
+    let tail_len = (keep * 2 / 5).max(4).min(keep - 1);
+    let head_len = keep - tail_len;
+    let mut out = String::with_capacity(name.len().min(max_chars * 4));
+    out.extend(&chars[..head_len]);
+    out.push_str("...");
+    out.extend(&chars[chars.len() - tail_len..]);
+    out
 }

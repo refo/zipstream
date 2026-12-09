@@ -18,8 +18,9 @@ use crate::fs_util::{
     PartialFileTracker, apply_metadata, matches_existing_size, preallocate_file, write_all_at,
 };
 use crate::http::range::{
-    fetch_range_bytes, fetch_range_bytes_progress, fetch_range_bytes_with_options, is_retryable,
-    open_range_stream, wait_cancelled,
+    RateLimitGate, effective_max_retries, fetch_range_bytes, fetch_range_bytes_progress,
+    fetch_range_bytes_with_options, is_retryable, open_range_stream_once, retry_delay,
+    wait_cancelled,
 };
 use crate::path::{
     PathFilter, StripMode, WrapMode, allocate_wrapper_dir, compute_auto_strip_depth,
@@ -36,6 +37,10 @@ use crate::zip::central_dir::{
 const EOCD_TAIL_PROBE_BYTES: u64 = 65_557;
 const FILE_BUF_SIZE: usize = 128 * 1024;
 const INFLATE_OUT_BUF: usize = 64 * 1024;
+/// Store streams directly to disk via pwrite (no reorder RAM), so larger segments
+/// dramatically cut HTTP Range request count (avoiding CDN 429 rate limits).
+const STORE_MIN_SEGMENT_SIZE: u64 = 8 * 1024 * 1024;
+const STORE_MAX_SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
 
 pub async fn run_parallel_range(
     range_client: &Client,
@@ -46,6 +51,8 @@ pub async fn run_parallel_range(
     tracker: Arc<PartialFileTracker>,
     cancel: watch::Receiver<bool>,
 ) -> Result<(), ZipstreamError> {
+    let rate_gate = Arc::new(RateLimitGate::new());
+
     // 1. Fetch tail to locate EOCD / Zip64 EOCD
     let tail_len = total_size.min(EOCD_TAIL_PROBE_BYTES);
     let tail_start = total_size - tail_len;
@@ -55,6 +62,7 @@ pub async fn run_parallel_range(
         tail_start,
         total_size - 1,
         config.retries,
+        &rate_gate,
         &cancel,
     )
     .await?;
@@ -73,6 +81,7 @@ pub async fn run_parallel_range(
                 offset,
                 z64_end,
                 config.retries,
+                &rate_gate,
                 &cancel,
             )
             .await?;
@@ -107,6 +116,7 @@ pub async fn run_parallel_range(
             cd_offset,
             cd_offset + cd_size - 1,
             config.retries,
+            &rate_gate,
             &cancel,
         )
         .await?
@@ -363,6 +373,7 @@ pub async fn run_parallel_range(
                         let client = range_client.clone();
                         let url = final_url.to_string();
                         let retries = config.retries;
+                        let rate_gate = rate_gate.clone();
                         let progress = progress.clone();
                         let tracker = tracker.clone();
                         let cancel = cancel.clone();
@@ -376,6 +387,7 @@ pub async fn run_parallel_range(
                                 end_incl,
                                 files,
                                 retries,
+                                &rate_gate,
                                 progress,
                                 tracker,
                                 cancel,
@@ -433,6 +445,7 @@ pub async fn run_parallel_range(
             config.jobs,
             config.retries,
             config.verbose,
+            rate_gate.clone(),
             progress.clone(),
             tracker.clone(),
             cancel.clone(),
@@ -453,6 +466,7 @@ async fn process_coalesced_batch(
     range_end_inclusive: u64,
     files: Vec<PlannedFile>,
     retries: u32,
+    rate_gate: &RateLimitGate,
     progress: Arc<Progress>,
     tracker: Arc<PartialFileTracker>,
     cancel: watch::Receiver<bool>,
@@ -467,6 +481,7 @@ async fn process_coalesced_batch(
         range_start,
         range_end_inclusive,
         retries,
+        rate_gate,
         Some(&progress),
         false,
         &cancel,
@@ -592,6 +607,7 @@ async fn process_large_file(
     jobs: usize,
     retries: u32,
     verbose: bool,
+    rate_gate: Arc<RateLimitGate>,
     progress: Arc<Progress>,
     tracker: Arc<PartialFileTracker>,
     cancel: watch::Receiver<bool>,
@@ -612,6 +628,7 @@ async fn process_large_file(
         f.local_header_offset,
         lfh_end,
         retries,
+        &rate_gate,
         Some(&progress),
         false,
         &cancel,
@@ -646,6 +663,8 @@ async fn process_large_file(
                 data_offset,
                 jobs,
                 retries,
+                verbose,
+                rate_gate,
                 progress,
                 tracker,
                 cancel,
@@ -660,6 +679,7 @@ async fn process_large_file(
                 data_offset,
                 jobs,
                 retries,
+                rate_gate,
                 progress,
                 tracker,
                 cancel,
@@ -670,8 +690,10 @@ async fn process_large_file(
     }
 }
 
-/// Parallel chunked Store extraction: preallocates output file, streams chunks across `jobs`
-/// connections, writes directly via `pwrite`/`write_all_at`, and merges CRCs with `Hasher::combine`.
+/// Parallel segmented Store extraction: preallocates output file, divides payload into
+/// large segments (up to 64 MB, typically 1 segment per worker to minimize HTTP request count
+/// and avoid CDN rate limits), streams directly via `pwrite`/`write_all_at` with resumable
+/// retries, and merges CRCs with `Hasher::combine`.
 #[allow(clippy::too_many_arguments)]
 async fn extract_large_store(
     client: &Client,
@@ -680,6 +702,8 @@ async fn extract_large_store(
     data_offset: u64,
     jobs: usize,
     retries: u32,
+    verbose: bool,
+    rate_gate: Arc<RateLimitGate>,
     progress: Arc<Progress>,
     tracker: Arc<PartialFileTracker>,
     cancel: watch::Receiver<bool>,
@@ -690,7 +714,18 @@ async fn extract_large_store(
     let shared_file = Arc::new(file);
 
     let total_len = f.compressed_size;
-    let num_chunks = total_len.div_ceil(CHUNK_SIZE) as usize;
+    let segment_size = total_len
+        .div_ceil(jobs.max(1) as u64)
+        .clamp(STORE_MIN_SEGMENT_SIZE, STORE_MAX_SEGMENT_SIZE);
+    let num_chunks = total_len.div_ceil(segment_size) as usize;
+    if verbose {
+        progress.log_verbose(&format!(
+            "store plan: {num_chunks} segments x {} for '{}'",
+            crate::progress::format_bytes(segment_size),
+            f.display_rel_path
+        ));
+    }
+
     let sem = Arc::new(Semaphore::new(jobs.max(1)));
     let mut set: JoinSet<Result<(usize, u32, u64), ZipstreamError>> = JoinSet::new();
     let mut results: Vec<(usize, u32, u64)> = Vec::with_capacity(num_chunks);
@@ -726,20 +761,21 @@ async fn extract_large_store(
                     let idx = next_idx;
                     next_idx += 1;
 
-                    let rel_start = idx as u64 * CHUNK_SIZE;
-                    let chunk_len = (total_len - rel_start).min(CHUNK_SIZE);
+                    let rel_start = idx as u64 * segment_size;
+                    let chunk_len = (total_len - rel_start).min(segment_size);
                     let abs_start = data_offset + rel_start;
                     let abs_end = abs_start + chunk_len - 1;
 
                     let client = client.clone();
                     let url = url.to_string();
                     let file = shared_file.clone();
+                    let rate_gate = rate_gate.clone();
                     let progress = progress.clone();
                     let cancel = cancel.clone();
 
                     set.spawn(async move {
                         let _permit = permit;
-                        download_store_chunk(
+                        download_store_segment(
                             &client,
                             &url,
                             abs_start,
@@ -748,6 +784,7 @@ async fn extract_large_store(
                             chunk_len,
                             file,
                             retries,
+                            rate_gate,
                             progress,
                             cancel,
                         )
@@ -806,8 +843,11 @@ async fn extract_large_store(
     Ok(())
 }
 
+/// Download a Store segment `[abs_start, abs_end]` directly to `file` at `file_offset`,
+/// resuming from `abs_start + written` on transient network/429/5xx errors without
+/// re-downloading already-written bytes.
 #[allow(clippy::too_many_arguments)]
-async fn download_store_chunk(
+async fn download_store_segment(
     client: &Client,
     url: &str,
     abs_start: u64,
@@ -816,110 +856,107 @@ async fn download_store_chunk(
     expected_len: u64,
     file: Arc<File>,
     retries: u32,
+    rate_gate: Arc<RateLimitGate>,
     progress: Arc<Progress>,
     cancel: watch::Receiver<bool>,
 ) -> Result<u32, ZipstreamError> {
+    const WRITE_FLUSH_THRESHOLD: usize = 256 * 1024;
+
+    let mut hasher = Hasher::new();
+    let mut flushed_written: u64 = 0;
     let mut attempt: u32 = 0;
 
-    loop {
+    while flushed_written < expected_len {
         if *cancel.borrow() {
             return Err(ZipstreamError::Interrupted);
         }
 
-        let res = stream_store_chunk_once(
-            client,
-            url,
-            abs_start,
-            abs_end,
-            file_offset,
-            expected_len,
-            &file,
-            &progress,
-            &cancel,
-        )
+        let cur_start = abs_start + flushed_written;
+        let step_res: Result<(), ZipstreamError> = async {
+            let mut resp =
+                open_range_stream_once(client, url, cur_start, abs_end, &rate_gate, &cancel)
+                    .await?;
+            let mut write_buf = Vec::with_capacity(WRITE_FLUSH_THRESHOLD);
+
+            while let Some(piece) = tokio::select! {
+                c = resp.chunk() => c.map_err(|e| ZipstreamError::Network(e.to_string()))?,
+                _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
+            } {
+                if piece.is_empty() {
+                    continue;
+                }
+                let pending_total = flushed_written + write_buf.len() as u64 + piece.len() as u64;
+                if pending_total > expected_len {
+                    return Err(ZipstreamError::Network(
+                        "range stream exceeded expected segment length".into(),
+                    ));
+                }
+                write_buf.extend_from_slice(&piece);
+
+                if write_buf.len() >= WRITE_FLUSH_THRESHOLD {
+                    let to_write =
+                        std::mem::replace(&mut write_buf, Vec::with_capacity(WRITE_FLUSH_THRESHOLD));
+                    let len = to_write.len() as u64;
+                    let pos = file_offset + flushed_written;
+                    let f = file.clone();
+                    let buf_back = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+                        write_all_at(&f, pos, &to_write)?;
+                        Ok(to_write)
+                    })
+                    .await
+                    .map_err(|e| ZipstreamError::Io(io::Error::other(e.to_string())))??;
+                    hasher.update(&buf_back);
+                    flushed_written += len;
+                    progress.add_bytes(len);
+                }
+            }
+
+            if !write_buf.is_empty() {
+                let len = write_buf.len() as u64;
+                let pos = file_offset + flushed_written;
+                let f = file.clone();
+                let buf_back = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+                    write_all_at(&f, pos, &write_buf)?;
+                    Ok(write_buf)
+                })
+                .await
+                .map_err(|e| ZipstreamError::Io(io::Error::other(e.to_string())))??;
+                hasher.update(&buf_back);
+                flushed_written += len;
+                progress.add_bytes(len);
+            }
+
+            if flushed_written < expected_len {
+                return Err(ZipstreamError::Network(format!(
+                    "truncated store segment: got {flushed_written}/{expected_len} bytes"
+                )));
+            }
+            Ok(())
+        }
         .await;
 
-        match res {
-            Ok(crc) => return Ok(crc),
-            Err(err) if attempt < retries && is_retryable(&err) => {
+        match step_res {
+            Ok(()) => break,
+            Err(err) if is_retryable(&err) && attempt < effective_max_retries(&err, retries) => {
                 attempt += 1;
+                let max_for_err = effective_max_retries(&err, retries);
+                let delay = retry_delay(&err, attempt);
+                if matches!(err, ZipstreamError::HttpStatus { status: 429, .. }) {
+                    rate_gate.backoff(delay);
+                }
                 progress.print_warning(&format!(
-                    "chunk bytes={abs_start}-{abs_end} failed ({err}), retrying ({attempt}/{retries})..."
+                    "segment bytes={cur_start}-{abs_end} failed ({err}), waiting {:.1}s ({attempt}/{max_for_err})",
+                    delay.as_secs_f64()
                 ));
-                let backoff_ms = 200u64.saturating_mul(1u64 << attempt.min(5));
                 tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {}
+                    _ = tokio::time::sleep(delay) => {}
                     _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
                 }
             }
             Err(err) => return Err(err),
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-async fn stream_store_chunk_once(
-    client: &Client,
-    url: &str,
-    abs_start: u64,
-    abs_end: u64,
-    file_offset: u64,
-    expected_len: u64,
-    file: &Arc<File>,
-    progress: &Arc<Progress>,
-    cancel: &watch::Receiver<bool>,
-) -> Result<u32, ZipstreamError> {
-    const WRITE_FLUSH_THRESHOLD: usize = 256 * 1024;
-    // Outer `download_store_chunk` owns the retry loop; use 0 retries here to avoid N^2 retries.
-    let mut resp = open_range_stream(client, url, abs_start, abs_end, 0, cancel).await?;
-    let mut hasher = Hasher::new();
-    let mut written: u64 = 0;
-    let mut write_buf = Vec::with_capacity(WRITE_FLUSH_THRESHOLD);
-    let mut buf_file_offset = file_offset;
-
-    while let Some(piece) = tokio::select! {
-        c = resp.chunk() => c.map_err(|e| ZipstreamError::Network(e.to_string()))?,
-        _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
-    } {
-        if piece.is_empty() {
-            continue;
-        }
-        let next_written = written + piece.len() as u64;
-        if next_written > expected_len {
-            return Err(ZipstreamError::Network(
-                "range stream exceeded expected chunk length".into(),
-            ));
-        }
-        hasher.update(&piece);
-        write_buf.extend_from_slice(&piece);
-        let len = piece.len() as u64;
-        written = next_written;
-        progress.add_bytes(len);
-
-        if write_buf.len() >= WRITE_FLUSH_THRESHOLD {
-            let to_write = std::mem::replace(&mut write_buf, Vec::with_capacity(WRITE_FLUSH_THRESHOLD));
-            let pos = buf_file_offset;
-            buf_file_offset += to_write.len() as u64;
-            let f_ref = file.clone();
-            tokio::task::spawn_blocking(move || write_all_at(&f_ref, pos, &to_write))
-                .await
-                .map_err(|e| ZipstreamError::Io(io::Error::other(e.to_string())))??;
-        }
-    }
-
-    if !write_buf.is_empty() {
-        let pos = buf_file_offset;
-        let f_ref = file.clone();
-        tokio::task::spawn_blocking(move || write_all_at(&f_ref, pos, &write_buf))
-            .await
-            .map_err(|e| ZipstreamError::Io(io::Error::other(e.to_string())))??;
-    }
-
-    if written != expected_len {
-        return Err(ZipstreamError::Network(format!(
-            "truncated store chunk: expected {expected_len} bytes, got {written}"
-        )));
-    }
     Ok(hasher.finalize())
 }
 
@@ -934,6 +971,7 @@ async fn extract_large_deflate(
     data_offset: u64,
     jobs: usize,
     retries: u32,
+    rate_gate: Arc<RateLimitGate>,
     progress: Arc<Progress>,
     tracker: Arc<PartialFileTracker>,
     cancel: watch::Receiver<bool>,
@@ -1094,6 +1132,7 @@ async fn extract_large_deflate(
                     let client = client.clone();
                     let url = url.to_string();
                     let tx = tx.clone();
+                    let rate_gate = rate_gate.clone();
                     let progress = progress.clone();
                     let cancel = cancel.clone();
 
@@ -1104,6 +1143,7 @@ async fn extract_large_deflate(
                             abs_start,
                             abs_end,
                             retries,
+                            &rate_gate,
                             Some(&progress),
                             &cancel,
                         )

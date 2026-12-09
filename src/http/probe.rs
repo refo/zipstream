@@ -89,6 +89,7 @@ pub async fn probe_url(
         other => Err(ZipstreamError::HttpStatus {
             status: other.as_u16(),
             reason: other.canonical_reason().unwrap_or("HTTP error").to_string(),
+            retry_after_secs: None,
         }),
     }
 }
@@ -108,6 +109,7 @@ async fn open_plain_stream(
         return Err(ZipstreamError::HttpStatus {
             status: status.as_u16(),
             reason: status.canonical_reason().unwrap_or("HTTP error").to_string(),
+            retry_after_secs: None,
         });
     }
 

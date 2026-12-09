@@ -9,7 +9,11 @@ pub enum ZipstreamError {
     InvalidUrl(String),
 
     #[error("HTTP {status}: {reason}")]
-    HttpStatus { status: u16, reason: String },
+    HttpStatus {
+        status: u16,
+        reason: String,
+        retry_after_secs: Option<u64>,
+    },
 
     #[error("network error: {0}")]
     Network(String),
