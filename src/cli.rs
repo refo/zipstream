@@ -63,7 +63,7 @@ pub struct CliArgs {
     pub json: bool,
 
     /// Max parallel HTTP connections/workers (1 forces single-stream mode)
-    #[arg(short = 'j', long = "jobs", default_value_t = 8)]
+    #[arg(short = 'j', long = "jobs", default_value_t = 4)]
     pub jobs: usize,
 
     /// Extra HTTP request header ("Name: Value"), repeatable

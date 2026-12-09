@@ -4,49 +4,150 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use reqwest::header::{RANGE, RETRY_AFTER};
 use reqwest::{Client, Response, StatusCode};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::error::ZipstreamError;
 use crate::progress::Progress;
 
-/// Shared cooldown gate across all Range workers so an HTTP 429 pauses everyone
-/// together instead of letting N workers hammer the server simultaneously.
-#[derive(Debug, Default)]
+const STEPDOWN_DEBOUNCE: Duration = Duration::from_secs(1);
+
+struct GateState {
+    cooldown_until: Option<Instant>,
+    last_stepdown: Option<Instant>,
+    limit: usize,
+    in_flight: usize,
+}
+
+/// Shared rate-limit & adaptive-concurrency gate across all Range workers.
+///
+/// - Enforces at most `limit` concurrent Range requests in flight at a time.
+/// - On HTTP 429, pauses all workers together (honoring `Retry-After` when present)
+///   and multiplicatively reduces `limit` (`8 -> 4 -> 2 -> 1`, debounced so a simultaneous
+///   burst of 429s only steps down once).
 pub struct RateLimitGate {
-    until: Mutex<Option<Instant>>,
+    state: Mutex<GateState>,
+    notify: Notify,
+}
+
+pub struct RateSlotGuard {
+    gate: Arc<RateLimitGate>,
+}
+
+impl Drop for RateSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.gate.state.lock() {
+            st.in_flight = st.in_flight.saturating_sub(1);
+        }
+        self.gate.notify.notify_waiters();
+    }
 }
 
 impl RateLimitGate {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(initial_limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(GateState {
+                cooldown_until: None,
+                last_stepdown: None,
+                limit: initial_limit.max(1),
+                in_flight: 0,
+            }),
+            notify: Notify::new(),
+        })
     }
 
-    /// Push the shared cooldown deadline forward by `delay`.
-    pub fn backoff(&self, delay: Duration) {
-        let target = Instant::now() + delay;
-        if let Ok(mut guard) = self.until.lock() {
-            match *guard {
+    pub fn current_limit(&self) -> usize {
+        self.state.lock().map(|s| s.limit).unwrap_or(1)
+    }
+
+    /// Wait for any active cooldown AND acquire one concurrency slot (released on drop).
+    pub async fn acquire_slot(
+        self: &Arc<Self>,
+        cancel: &watch::Receiver<bool>,
+    ) -> Result<RateSlotGuard, ZipstreamError> {
+        loop {
+            if *cancel.borrow() {
+                return Err(ZipstreamError::Interrupted);
+            }
+
+            let wait_action = {
+                let mut st = self.state.lock().unwrap();
+                let now = Instant::now();
+                if let Some(deadline) = st.cooldown_until {
+                    if deadline > now {
+                        Err(Some(deadline - now))
+                    } else {
+                        st.cooldown_until = None;
+                        if st.in_flight < st.limit {
+                            st.in_flight += 1;
+                            Ok(())
+                        } else {
+                            Err(None)
+                        }
+                    }
+                } else if st.in_flight < st.limit {
+                    st.in_flight += 1;
+                    Ok(())
+                } else {
+                    Err(None)
+                }
+            };
+
+            match wait_action {
+                Ok(()) => return Ok(RateSlotGuard { gate: self.clone() }),
+                Err(Some(sleep_dur)) => {
+                    tokio::select! {
+                        _ = tokio::time::sleep(sleep_dur) => {}
+                        _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
+                    }
+                }
+                Err(None) => {
+                    let notified = self.notify.notified();
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Record an HTTP 429 rate-limit response: push shared cooldown forward and
+    /// step down concurrency (debounced so parallel workers don't collapse 8->1 at once).
+    pub fn on_rate_limited(&self, delay: Duration, progress: Option<&Arc<Progress>>) {
+        let now = Instant::now();
+        let target = now + delay;
+        let stepped = {
+            let mut st = self.state.lock().unwrap();
+            match st.cooldown_until {
                 Some(existing) if existing >= target => {}
-                _ => *guard = Some(target),
+                _ => st.cooldown_until = Some(target),
             }
-        }
-    }
 
-    /// Wait until any active cooldown has elapsed (or cancellation fires).
-    pub async fn wait(&self, cancel: &watch::Receiver<bool>) -> Result<(), ZipstreamError> {
-        let sleep_dur = {
-            let guard = self.until.lock().ok();
-            guard
-                .and_then(|g| *g)
-                .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
-        };
-        if let Some(dur) = sleep_dur {
-            tokio::select! {
-                _ = tokio::time::sleep(dur) => {}
-                _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
+            let can_step = st
+                .last_stepdown
+                .map(|t| now.duration_since(t) >= STEPDOWN_DEBOUNCE)
+                .unwrap_or(true);
+
+            if can_step && st.limit > 1 {
+                let prev = st.limit;
+                let next = (prev / 2).max(1);
+                st.limit = next;
+                st.last_stepdown = Some(now);
+                Some((prev, next))
+            } else {
+                None
             }
+        };
+
+        if let Some((prev, next)) = stepped
+            && let Some(p) = progress
+        {
+            p.set_mode_label(format!("parallel {next}x"));
+            p.print_warning(&format!(
+                "rate-limited (HTTP 429) — cooling down {:.1}s and stepping down concurrency {prev}x -> {next}x",
+                delay.as_secs_f64()
+            ));
         }
-        Ok(())
     }
 }
 
@@ -61,7 +162,6 @@ pub fn retry_delay(err: &ZipstreamError, attempt: u32) -> Duration {
             if let Some(secs) = retry_after_secs {
                 Duration::from_secs((*secs).clamp(1, 60))
             } else {
-                // Escalating cooldown for rate limits: 2s, 4s, 8s, 15s, 20s
                 let secs = match attempt {
                     1 => 2,
                     2 => 4,
@@ -80,27 +180,27 @@ pub fn retry_delay(err: &ZipstreamError, attempt: u32) -> Duration {
     }
 }
 
-/// Effective max attempts: give HTTP 429 a little extra headroom (at least 5 retries)
-/// when retries are enabled so CDN rate-limit windows can recover cleanly.
+/// Effective max attempts: give HTTP 429 extra headroom when retries are enabled
+/// so adaptive concurrency step-down has room to converge and recover.
 pub fn effective_max_retries(err: &ZipstreamError, configured: u32) -> u32 {
     if configured == 0 {
         return 0;
     }
     match err {
-        ZipstreamError::HttpStatus { status: 429, .. } => configured.max(5),
+        ZipstreamError::HttpStatus { status: 429, .. } => configured.max(6),
         _ => configured,
     }
 }
 
 /// Fetch an inclusive byte range `[start, end_inclusive]` as a `Bytes` buffer,
-/// retrying on transient network/5xx/429 errors with exponential backoff.
+/// retrying on transient network/5xx/429 errors with adaptive rate-limit recovery.
 pub async fn fetch_range_bytes(
     client: &Client,
     url: &str,
     start: u64,
     end_inclusive: u64,
     max_retries: u32,
-    rate_gate: &RateLimitGate,
+    rate_gate: &Arc<RateLimitGate>,
     cancel: &watch::Receiver<bool>,
 ) -> Result<Bytes, ZipstreamError> {
     fetch_range_bytes_with_options(
@@ -124,7 +224,7 @@ pub async fn fetch_range_bytes_progress(
     start: u64,
     end_inclusive: u64,
     max_retries: u32,
-    rate_gate: &RateLimitGate,
+    rate_gate: &Arc<RateLimitGate>,
     progress: Option<&Arc<Progress>>,
     cancel: &watch::Receiver<bool>,
 ) -> Result<Bytes, ZipstreamError> {
@@ -149,7 +249,7 @@ pub async fn fetch_range_bytes_with_options(
     start: u64,
     end_inclusive: u64,
     max_retries: u32,
-    rate_gate: &RateLimitGate,
+    rate_gate: &Arc<RateLimitGate>,
     progress: Option<&Arc<Progress>>,
     count_bytes: bool,
     cancel: &watch::Receiver<bool>,
@@ -162,11 +262,13 @@ pub async fn fetch_range_bytes_with_options(
         if *cancel.borrow() {
             return Err(ZipstreamError::Interrupted);
         }
-        rate_gate.wait(cancel).await?;
 
-        let byte_progress = if count_bytes { progress } else { None };
-        let res =
-            try_fetch_once(client, url, &range_header, expected_len, byte_progress, cancel).await;
+        let res = {
+            let _slot = rate_gate.acquire_slot(cancel).await?;
+            let byte_progress = if count_bytes { progress } else { None };
+            try_fetch_once(client, url, &range_header, expected_len, byte_progress, cancel).await
+        };
+
         match res {
             Ok(bytes) => return Ok(bytes),
             Err(err)
@@ -176,11 +278,10 @@ pub async fn fetch_range_bytes_with_options(
                 let max_for_err = effective_max_retries(&err, max_retries);
                 let delay = retry_delay(&err, attempt);
                 if matches!(err, ZipstreamError::HttpStatus { status: 429, .. }) {
-                    rate_gate.backoff(delay);
-                }
-                if let Some(p) = progress {
+                    rate_gate.on_rate_limited(delay, progress);
+                } else if let Some(p) = progress {
                     p.print_warning(&format!(
-                        "range {range_header} failed ({err}), waiting {:.1}s ({attempt}/{max_for_err})",
+                        "range {range_header} failed ({err}), retrying in {:.1}s ({attempt}/{max_for_err})",
                         delay.as_secs_f64()
                     ));
                 }
@@ -195,19 +296,20 @@ pub async fn fetch_range_bytes_with_options(
 }
 
 /// Open a single streaming `206 Partial Content` response for `[start, end_inclusive]`
-/// (caller owns the retry/resume loop).
+/// while holding a `RateSlotGuard` (returned alongside the response so the slot stays
+/// held for the duration of the stream!).
 pub async fn open_range_stream_once(
     client: &Client,
     url: &str,
     start: u64,
     end_inclusive: u64,
-    rate_gate: &RateLimitGate,
+    rate_gate: &Arc<RateLimitGate>,
     cancel: &watch::Receiver<bool>,
-) -> Result<Response, ZipstreamError> {
+) -> Result<(Response, RateSlotGuard), ZipstreamError> {
     if *cancel.borrow() {
         return Err(ZipstreamError::Interrupted);
     }
-    rate_gate.wait(cancel).await?;
+    let slot = rate_gate.acquire_slot(cancel).await?;
 
     let range_header = format!("bytes={start}-{end_inclusive}");
     let resp = tokio::select! {
@@ -216,7 +318,8 @@ pub async fn open_range_stream_once(
         }
         _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
     };
-    validate_range_response(resp)
+    let resp = validate_range_response(resp)?;
+    Ok((resp, slot))
 }
 
 async fn try_fetch_once(

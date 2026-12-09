@@ -1038,5 +1038,98 @@ async fn sigint_exits_promptly_and_cleans_partial_files() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adaptive_429_stepdown_recovers_from_strict_concurrency_limit() {
+    let big_store = pseudo_random_bytes(25 * 1024 * 1024, 0xaaaa_bbbb_cccc_dddd);
+    let zip_bytes = Arc::new(build_zip(
+        &[("episode.mkv", &big_store, CompressionMethod::Stored, None)],
+        false,
+    ));
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let saw_429 = Arc::new(AtomicUsize::new(0));
+    let data_for_srv = zip_bytes.clone();
+    let in_flight_srv = in_flight.clone();
+    let saw_429_srv = saw_429.clone();
+
+    let app = Router::new().route(
+        "/archive.zip",
+        any(move |headers: HeaderMap| {
+            let data = data_for_srv.clone();
+            let in_flight = in_flight_srv.clone();
+            let saw_429 = saw_429_srv.clone();
+            async move {
+                let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                struct Guard(Arc<AtomicUsize>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let _g = Guard(in_flight);
+
+                let rh = headers
+                    .get(header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let total = data.len();
+                let (start, end) = parse_range(rh, total);
+                let len = end - start + 1;
+
+                // Simulate a strict CDN that rejects >2 concurrent large segment downloads with 429
+                if len >= 1024 * 1024 {
+                    if active > 2 {
+                        saw_429.fetch_add(1, Ordering::SeqCst);
+                        return Response::builder()
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .header(header::RETRY_AFTER, "1")
+                            .body(Body::empty())
+                            .unwrap();
+                    }
+                    // Hold briefly so concurrent workers overlap and trigger the limit
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                }
+
+                let slice = data[start..=end].to_vec();
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                    .header(header::CONTENT_LENGTH, slice.len().to_string())
+                    .body(Body::from(slice))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let out = bin_cmd()
+        .args([
+            &format!("http://{addr}/archive.zip"),
+            "-o",
+            tmp.path().to_str().unwrap(),
+            "-j",
+            "8",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "should recover from 429 via step-down, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(tmp.path().join("episode.mkv")).unwrap(), big_store);
+    assert!(
+        saw_429.load(Ordering::SeqCst) > 0,
+        "test should have triggered at least one 429"
+    );
+}
+
 #[allow(dead_code)]
 fn _assert_map_helper(_m: HashMap<String, Vec<u8>>, _p: &Path) {}

@@ -92,6 +92,12 @@ impl Progress {
         }
     }
 
+    pub fn set_mode_label(&self, label: impl Into<String>) {
+        if let Ok(mut st) = self.state.lock() {
+            st.mode_label = label.into();
+        }
+    }
+
     pub fn log_verbose(&self, message: &str) {
         let Ok(mut st) = self.state.lock() else {
             return;

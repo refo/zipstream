@@ -40,7 +40,7 @@ const INFLATE_OUT_BUF: usize = 64 * 1024;
 /// Store streams directly to disk via pwrite (no reorder RAM), so larger segments
 /// dramatically cut HTTP Range request count (avoiding CDN 429 rate limits).
 const STORE_MIN_SEGMENT_SIZE: u64 = 8 * 1024 * 1024;
-const STORE_MAX_SEGMENT_SIZE: u64 = 64 * 1024 * 1024;
+const STORE_MAX_SEGMENT_SIZE: u64 = 96 * 1024 * 1024;
 
 pub async fn run_parallel_range(
     range_client: &Client,
@@ -51,7 +51,7 @@ pub async fn run_parallel_range(
     tracker: Arc<PartialFileTracker>,
     cancel: watch::Receiver<bool>,
 ) -> Result<(), ZipstreamError> {
-    let rate_gate = Arc::new(RateLimitGate::new());
+    let rate_gate = RateLimitGate::new(config.jobs);
 
     // 1. Fetch tail to locate EOCD / Zip64 EOCD
     let tail_len = total_size.min(EOCD_TAIL_PROBE_BYTES);
@@ -466,7 +466,7 @@ async fn process_coalesced_batch(
     range_end_inclusive: u64,
     files: Vec<PlannedFile>,
     retries: u32,
-    rate_gate: &RateLimitGate,
+    rate_gate: &Arc<RateLimitGate>,
     progress: Arc<Progress>,
     tracker: Arc<PartialFileTracker>,
     cancel: watch::Receiver<bool>,
@@ -714,8 +714,9 @@ async fn extract_large_store(
     let shared_file = Arc::new(file);
 
     let total_len = f.compressed_size;
+    let active_jobs = rate_gate.current_limit().min(jobs).max(1);
     let segment_size = total_len
-        .div_ceil(jobs.max(1) as u64)
+        .div_ceil(active_jobs as u64)
         .clamp(STORE_MIN_SEGMENT_SIZE, STORE_MAX_SEGMENT_SIZE);
     let num_chunks = total_len.div_ceil(segment_size) as usize;
     if verbose {
@@ -873,7 +874,7 @@ async fn download_store_segment(
 
         let cur_start = abs_start + flushed_written;
         let step_res: Result<(), ZipstreamError> = async {
-            let mut resp =
+            let (mut resp, _slot) =
                 open_range_stream_once(client, url, cur_start, abs_end, &rate_gate, &cancel)
                     .await?;
             let mut write_buf = Vec::with_capacity(WRITE_FLUSH_THRESHOLD);
@@ -942,12 +943,13 @@ async fn download_store_segment(
                 let max_for_err = effective_max_retries(&err, retries);
                 let delay = retry_delay(&err, attempt);
                 if matches!(err, ZipstreamError::HttpStatus { status: 429, .. }) {
-                    rate_gate.backoff(delay);
+                    rate_gate.on_rate_limited(delay, Some(&progress));
+                } else {
+                    progress.print_warning(&format!(
+                        "segment bytes={cur_start}-{abs_end} failed ({err}), retrying in {:.1}s ({attempt}/{max_for_err})",
+                        delay.as_secs_f64()
+                    ));
                 }
-                progress.print_warning(&format!(
-                    "segment bytes={cur_start}-{abs_end} failed ({err}), waiting {:.1}s ({attempt}/{max_for_err})",
-                    delay.as_secs_f64()
-                ));
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
                     _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),

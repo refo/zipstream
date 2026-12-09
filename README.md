@@ -75,7 +75,7 @@ zipstream <url> [options]
 | `--unwrap` | Shorthand for `--strip-components auto` |
 | `--wrap` | Always wrap entries in a generated directory |
 | `--no-wrap` | Never wrap entries (extract directly) |
-| `-j, --jobs <n>` | Max parallel connections/workers (default: `8`; `1` forces streaming mode) |
+| `-j, --jobs <n>` | Max parallel connections/workers (default: `4`; `1` forces streaming mode; automatically steps down on HTTP 429) |
 | `-H, --header <"Name: Value">` | Custom HTTP request header (repeatable) |
 | `--retries <n>` | Max retries per Range request on transient errors (default: `3`) |
 | `--skip-existing` | Skip files that already exist with matching size |
