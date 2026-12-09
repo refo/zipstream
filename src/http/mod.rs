@@ -11,7 +11,6 @@ use crate::error::ZipstreamError;
 const DEFAULT_USER_AGENT: &str = concat!("zipstream/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
-const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
 
 fn base_headers(extra: &HeaderMap) -> HeaderMap {
     let mut headers = extra.clone();
@@ -34,15 +33,15 @@ pub fn build_stream_client(extra_headers: &HeaderMap) -> Result<Client, Zipstrea
         .map_err(|e| ZipstreamError::Network(format!("failed to initialize HTTP client: {e}")))
 }
 
-/// Client for parallel Range requests: uses HTTP/1.1 connection pooling so `jobs`
-/// concurrent Range requests open separate TCP connections instead of multiplexing
-/// over a single HTTP/2 socket.
-pub fn build_range_client(extra_headers: &HeaderMap, jobs: usize) -> Result<Client, ZipstreamError> {
+/// Client for parallel Range requests: uses HTTP/1.1 with fresh connections per Range
+/// request (`pool_max_idle_per_host(0)`). Because Range requests are large (4–96 MB),
+/// a fresh TLS handshake is negligible (~50ms) and avoids silent 20s keep-alive stalls
+/// on CDN edge proxies after `206 Partial Content` responses.
+pub fn build_range_client(extra_headers: &HeaderMap, _jobs: usize) -> Result<Client, ZipstreamError> {
     Client::builder()
         .default_headers(base_headers(extra_headers))
         .http1_only()
-        .pool_max_idle_per_host(jobs.max(2))
-        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .pool_max_idle_per_host(0)
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
         .tcp_keepalive(Duration::from_secs(15))
