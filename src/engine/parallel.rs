@@ -18,7 +18,8 @@ use crate::fs_util::{
     PartialFileTracker, apply_metadata, matches_existing_size, preallocate_file, write_all_at,
 };
 use crate::http::range::{
-    fetch_range_bytes, fetch_range_bytes_progress, is_retryable, open_range_stream, wait_cancelled,
+    fetch_range_bytes, fetch_range_bytes_progress, fetch_range_bytes_with_options, is_retryable,
+    open_range_stream, wait_cancelled,
 };
 use crate::path::{
     PathFilter, StripMode, WrapMode, allocate_wrapper_dir, compute_auto_strip_depth,
@@ -414,6 +415,16 @@ pub async fn run_parallel_range(
         if *cancel.borrow() {
             return Err(ZipstreamError::Interrupted);
         }
+        if config.verbose {
+            progress.log_verbose(&format!(
+                "large file: '{}' offset={} comp={} uncomp={} method={:?}",
+                file.display_rel_path,
+                file.local_header_offset,
+                file.compressed_size,
+                file.uncompressed_size,
+                file.compression_method
+            ));
+        }
         process_large_file(
             range_client,
             final_url,
@@ -421,6 +432,7 @@ pub async fn run_parallel_range(
             file,
             config.jobs,
             config.retries,
+            config.verbose,
             progress.clone(),
             tracker.clone(),
             cancel.clone(),
@@ -449,8 +461,17 @@ async fn process_coalesced_batch(
         progress.set_current_file(&first.display_rel_path);
     }
 
-    let raw = fetch_range_bytes(client, url, range_start, range_end_inclusive, retries, &cancel)
-        .await?;
+    let raw = fetch_range_bytes_with_options(
+        client,
+        url,
+        range_start,
+        range_end_inclusive,
+        retries,
+        Some(&progress),
+        false,
+        &cancel,
+    )
+    .await?;
 
     // Extract entries from the fetched batch on a blocking thread (SIMD inflate + disk I/O)
     tokio::task::spawn_blocking(move || -> Result<(), ZipstreamError> {
@@ -570,6 +591,7 @@ async fn process_large_file(
     f: PlannedFile,
     jobs: usize,
     retries: u32,
+    verbose: bool,
     progress: Arc<Progress>,
     tracker: Arc<PartialFileTracker>,
     cancel: watch::Receiver<bool>,
@@ -578,17 +600,31 @@ async fn process_large_file(
 
     // Resolve exact payload start offset via a tiny 30-byte LFH Range read
     let lfh_end = (f.local_header_offset + 29).min(total_archive_size - 1);
-    let lfh_prefix = fetch_range_bytes(
+    if verbose {
+        progress.log_verbose(&format!(
+            "reading LFH bytes={}-{lfh_end} for '{}'",
+            f.local_header_offset, f.display_rel_path
+        ));
+    }
+    let lfh_prefix = fetch_range_bytes_with_options(
         client,
         url,
         f.local_header_offset,
         lfh_end,
         retries,
+        Some(&progress),
+        false,
         &cancel,
     )
     .await?;
     let lfh_len = parse_lfh_header_len(&lfh_prefix)? as u64;
     let data_offset = f.local_header_offset + lfh_len;
+    if verbose {
+        progress.log_verbose(&format!(
+            "resolved LFH len={lfh_len}, data_offset={data_offset} for '{}'",
+            f.display_rel_path
+        ));
+    }
 
     if data_offset + f.compressed_size > total_archive_size {
         return Err(ZipstreamError::BadZip(format!(
@@ -798,7 +834,6 @@ async fn download_store_chunk(
             file_offset,
             expected_len,
             &file,
-            retries,
             &progress,
             &cancel,
         )
@@ -808,6 +843,9 @@ async fn download_store_chunk(
             Ok(crc) => return Ok(crc),
             Err(err) if attempt < retries && is_retryable(&err) => {
                 attempt += 1;
+                progress.print_warning(&format!(
+                    "chunk bytes={abs_start}-{abs_end} failed ({err}), retrying ({attempt}/{retries})..."
+                ));
                 let backoff_ms = 200u64.saturating_mul(1u64 << attempt.min(5));
                 tokio::select! {
                     _ = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {}
@@ -828,12 +866,12 @@ async fn stream_store_chunk_once(
     file_offset: u64,
     expected_len: u64,
     file: &Arc<File>,
-    retries: u32,
     progress: &Arc<Progress>,
     cancel: &watch::Receiver<bool>,
 ) -> Result<u32, ZipstreamError> {
     const WRITE_FLUSH_THRESHOLD: usize = 256 * 1024;
-    let mut resp = open_range_stream(client, url, abs_start, abs_end, retries, cancel).await?;
+    // Outer `download_store_chunk` owns the retry loop; use 0 retries here to avoid N^2 retries.
+    let mut resp = open_range_stream(client, url, abs_start, abs_end, 0, cancel).await?;
     let mut hasher = Hasher::new();
     let mut written: u64 = 0;
     let mut write_buf = Vec::with_capacity(WRITE_FLUSH_THRESHOLD);

@@ -44,7 +44,7 @@ struct JsonDoneEvent<'a> {
 
 struct RenderState {
     last_tty_draw: Instant,
-    last_line_len: usize,
+    has_active_line: bool,
     last_json_bytes: u64,
     current_file: String,
     mode_label: String,
@@ -72,7 +72,7 @@ impl Progress {
             started_at: Instant::now(),
             state: Mutex::new(RenderState {
                 last_tty_draw: Instant::now() - TTY_TICK,
-                last_line_len: 0,
+                has_active_line: false,
                 last_json_bytes: 0,
                 current_file: String::new(),
                 mode_label: mode_label.into(),
@@ -81,10 +81,26 @@ impl Progress {
     }
 
     pub fn set_current_file(&self, name: &str) {
+        let downloaded = self.bytes_downloaded.load(Ordering::Relaxed);
         if let Ok(mut st) = self.state.lock() {
             st.current_file.clear();
             st.current_file.push_str(name);
+            if self.output_mode == OutputMode::Human && self.is_tty {
+                st.last_tty_draw = Instant::now();
+                self.draw_tty_locked(&mut st, downloaded);
+            }
         }
+    }
+
+    pub fn log_verbose(&self, message: &str) {
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        if self.output_mode == OutputMode::Human && self.is_tty {
+            clear_tty_line(&mut st);
+        }
+        let elapsed = self.started_at.elapsed().as_secs_f64();
+        let _ = writeln!(io::stderr(), "[+{elapsed:6.2}s] {message}");
     }
 
     pub fn add_bytes(&self, delta: u64) {
@@ -265,9 +281,9 @@ impl Progress {
     fn draw_tty_locked(&self, st: &mut RenderState, downloaded: u64) {
         let elapsed = self.started_at.elapsed().as_secs_f64().max(0.05);
         let speed = downloaded as f64 / elapsed;
-        let name = truncate_name(&st.current_file, 40);
+        let max_width = terminal_width();
 
-        let line = match self.total_bytes {
+        let prefix = match self.total_bytes {
             Some(total) if total > 0 => {
                 let pct = (downloaded.saturating_mul(100) / total).min(100);
                 let eta = if speed > 1.0 && downloaded < total {
@@ -277,7 +293,7 @@ impl Progress {
                     String::new()
                 };
                 format!(
-                    "\r  [{}] {pct}% | {} / {} | {}/s{eta} | {name}",
+                    "  [{}] {pct}% | {}/{} | {}/s{eta} | ",
                     st.mode_label,
                     format_bytes(downloaded),
                     format_bytes(total),
@@ -285,28 +301,43 @@ impl Progress {
                 )
             }
             _ => format!(
-                "\r  [{}] {} | {}/s | {name}",
+                "  [{}] {} | {}/s | ",
                 st.mode_label,
                 format_bytes(downloaded),
                 format_bytes(speed as u64),
             ),
         };
 
+        let remaining = max_width.saturating_sub(prefix.chars().count());
+        let line = if remaining >= 8 && !st.current_file.is_empty() {
+            format!("{prefix}{}", truncate_name(&st.current_file, remaining))
+        } else {
+            prefix.trim_end_matches(" | ").to_string()
+        };
+
         let mut stderr = io::stderr();
-        let pad = st.last_line_len.saturating_sub(line.len());
-        let _ = write!(stderr, "{line}{}", " ".repeat(pad));
+        let _ = write!(stderr, "\r\x1b[2K{line}");
         let _ = stderr.flush();
-        st.last_line_len = line.len();
+        st.has_active_line = true;
     }
 }
 
 fn clear_tty_line(st: &mut RenderState) {
-    if st.last_line_len > 0 {
+    if st.has_active_line {
         let mut stderr = io::stderr();
-        let _ = write!(stderr, "\r{}\r", " ".repeat(st.last_line_len + 2));
+        let _ = write!(stderr, "\r\x1b[2K");
         let _ = stderr.flush();
-        st.last_line_len = 0;
+        st.has_active_line = false;
     }
+}
+
+fn terminal_width() -> usize {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&w| w >= 40)
+        .map(|w| w.saturating_sub(2))
+        .unwrap_or(78)
 }
 
 pub fn format_bytes(bytes: u64) -> String {

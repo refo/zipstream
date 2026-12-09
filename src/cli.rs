@@ -93,6 +93,10 @@ pub struct CliArgs {
     /// Print resolved extraction paths without writing files
     #[arg(long = "dry-run")]
     pub dry_run: bool,
+
+    /// Print verbose diagnostic logs to stderr (HTTP ranges, timings, retries)
+    #[arg(short = 'v', long = "verbose")]
+    pub verbose: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +114,7 @@ pub struct RunConfig {
     pub exclude: Vec<String>,
     pub list: bool,
     pub dry_run: bool,
+    pub verbose: bool,
 }
 
 impl CliArgs {
@@ -185,6 +190,7 @@ impl CliArgs {
             exclude: self.exclude,
             list: self.list,
             dry_run: self.dry_run,
+            verbose: self.verbose,
         })
     }
 }

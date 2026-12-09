@@ -20,7 +20,17 @@ pub async fn fetch_range_bytes(
     max_retries: u32,
     cancel: &watch::Receiver<bool>,
 ) -> Result<Bytes, ZipstreamError> {
-    fetch_range_bytes_progress(client, url, start, end_inclusive, max_retries, None, cancel).await
+    fetch_range_bytes_with_options(
+        client,
+        url,
+        start,
+        end_inclusive,
+        max_retries,
+        None,
+        false,
+        cancel,
+    )
+    .await
 }
 
 pub async fn fetch_range_bytes_progress(
@@ -32,6 +42,30 @@ pub async fn fetch_range_bytes_progress(
     progress: Option<&Arc<Progress>>,
     cancel: &watch::Receiver<bool>,
 ) -> Result<Bytes, ZipstreamError> {
+    fetch_range_bytes_with_options(
+        client,
+        url,
+        start,
+        end_inclusive,
+        max_retries,
+        progress,
+        true,
+        cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_range_bytes_with_options(
+    client: &Client,
+    url: &str,
+    start: u64,
+    end_inclusive: u64,
+    max_retries: u32,
+    progress: Option<&Arc<Progress>>,
+    count_bytes: bool,
+    cancel: &watch::Receiver<bool>,
+) -> Result<Bytes, ZipstreamError> {
     let expected_len = (end_inclusive - start + 1) as usize;
     let range_header = format!("bytes={start}-{end_inclusive}");
 
@@ -41,11 +75,18 @@ pub async fn fetch_range_bytes_progress(
             return Err(ZipstreamError::Interrupted);
         }
 
-        let res = try_fetch_once(client, url, &range_header, expected_len, progress, cancel).await;
+        let byte_progress = if count_bytes { progress } else { None };
+        let res =
+            try_fetch_once(client, url, &range_header, expected_len, byte_progress, cancel).await;
         match res {
             Ok(bytes) => return Ok(bytes),
             Err(err) if attempt < max_retries && is_retryable(&err) => {
                 attempt += 1;
+                if let Some(p) = progress {
+                    p.print_warning(&format!(
+                        "range {range_header} failed ({err}), retrying ({attempt}/{max_retries})..."
+                    ));
+                }
                 let backoff_ms = 200u64.saturating_mul(1u64 << attempt.min(5));
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
