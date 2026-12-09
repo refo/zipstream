@@ -9,6 +9,8 @@ use reqwest::header::{ACCEPT_ENCODING, HeaderMap, HeaderValue, USER_AGENT};
 use crate::error::ZipstreamError;
 
 const DEFAULT_USER_AGENT: &str = concat!("zipstream/", env!("CARGO_PKG_VERSION"));
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn base_headers(extra: &HeaderMap) -> HeaderMap {
     let mut headers = extra.clone();
@@ -24,7 +26,8 @@ fn base_headers(extra: &HeaderMap) -> HeaderMap {
 pub fn build_stream_client(extra_headers: &HeaderMap) -> Result<Client, ZipstreamError> {
     Client::builder()
         .default_headers(base_headers(extra_headers))
-        .connect_timeout(Duration::from_secs(30))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
         .tcp_keepalive(Duration::from_secs(30))
         .build()
         .map_err(|e| ZipstreamError::Network(format!("failed to initialize HTTP client: {e}")))
@@ -38,7 +41,8 @@ pub fn build_range_client(extra_headers: &HeaderMap, jobs: usize) -> Result<Clie
         .default_headers(base_headers(extra_headers))
         .http1_only()
         .pool_max_idle_per_host(jobs.max(2))
-        .connect_timeout(Duration::from_secs(30))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
         .tcp_keepalive(Duration::from_secs(30))
         .build()
         .map_err(|e| ZipstreamError::Network(format!("failed to initialize Range HTTP client: {e}")))

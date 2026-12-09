@@ -1,5 +1,6 @@
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 use tokio::sync::watch;
@@ -8,6 +9,7 @@ use zipstream::cli::CliArgs;
 use zipstream::engine::execute;
 use zipstream::error::ZipstreamError;
 use zipstream::fs_util::PartialFileTracker;
+use zipstream::http::range::wait_cancelled;
 use zipstream::progress::{OutputMode, Progress};
 
 fn main() -> ExitCode {
@@ -57,11 +59,24 @@ fn main() -> ExitCode {
             if tokio::signal::ctrl_c().await.is_ok() {
                 let _ = cancel_tx_sig.send(true);
                 tracker_sig.cleanup_all();
+                // A second Ctrl+C immediately terminates the process
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    tracker_sig.cleanup_all();
+                    std::process::exit(130);
+                }
             }
         });
 
-        execute(&config, tracker.clone(), cancel_rx).await
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_rx.clone()) => Err(ZipstreamError::Interrupted),
+            res = execute(&config, tracker.clone(), cancel_rx) => res,
+        }
     });
+
+    // Shut down runtime with a short timeout so any lingering blocking I/O thread
+    // cannot hang process exit after cancellation or error.
+    rt.shutdown_timeout(Duration::from_millis(250));
 
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -23,7 +23,7 @@ pub async fn execute(
     // Allow Range probe when jobs > 1 OR when --list / --dry-run is requested
     // (Range mode lets --list / --dry-run inspect only the Central Directory without downloading payloads).
     let allow_range = config.jobs > 1 || config.list || config.dry_run;
-    let outcome = probe_url(&stream_client, &config.url, allow_range).await?;
+    let outcome = probe_url(&stream_client, &config.url, allow_range, &cancel).await?;
 
     match outcome {
         ProbeOutcome::RangeSupported {

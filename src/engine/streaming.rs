@@ -27,14 +27,16 @@ const FILE_BUF_SIZE: usize = 128 * 1024;
 /// into a synchronous `std::io::Read` for the blocking extraction stage.
 struct ChannelReader {
     rx: mpsc::Receiver<Result<Bytes, ZipstreamError>>,
+    cancel: watch::Receiver<bool>,
     current: Bytes,
     pos: usize,
 }
 
 impl ChannelReader {
-    fn new(rx: mpsc::Receiver<Result<Bytes, ZipstreamError>>) -> Self {
+    fn new(rx: mpsc::Receiver<Result<Bytes, ZipstreamError>>, cancel: watch::Receiver<bool>) -> Self {
         Self {
             rx,
+            cancel,
             current: Bytes::new(),
             pos: 0,
         }
@@ -43,9 +45,15 @@ impl ChannelReader {
 
 impl Read for ChannelReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if *self.cancel.borrow() {
+            return Err(io::Error::other("interrupted"));
+        }
         while self.pos >= self.current.len() {
             match self.rx.blocking_recv() {
                 Some(Ok(bytes)) => {
+                    if *self.cancel.borrow() {
+                        return Err(io::Error::other("interrupted"));
+                    }
                     if bytes.is_empty() {
                         continue;
                     }
@@ -92,7 +100,14 @@ pub async fn run_pipelined_streaming(
             };
             match chunk_res {
                 Ok(Some(bytes)) => {
-                    if tx.send(Ok(bytes)).await.is_err() {
+                    let sent = tokio::select! {
+                        r = tx.send(Ok(bytes)) => r.is_ok(),
+                        _ = wait_cancelled(cancel_prod.clone()) => {
+                            let _ = tx.try_send(Err(ZipstreamError::Interrupted));
+                            return;
+                        }
+                    };
+                    if !sent {
                         return;
                     }
                 }
@@ -108,11 +123,12 @@ pub async fn run_pipelined_streaming(
     let cfg = config.clone();
     let url = final_url.to_string();
     let cd = content_disposition.map(|s| s.to_string());
+    let cancel_reader = cancel.clone();
     let cancel_cons = cancel.clone();
 
-    let extract_res = tokio::task::spawn_blocking(move || {
+    let extract_handle = tokio::task::spawn_blocking(move || {
         extract_from_reader(
-            ChannelReader::new(rx),
+            ChannelReader::new(rx, cancel_reader),
             &cfg,
             &url,
             content_length,
@@ -120,9 +136,15 @@ pub async fn run_pipelined_streaming(
             tracker,
             cancel_cons,
         )
-    })
-    .await
-    .map_err(|e| ZipstreamError::Io(io::Error::other(e.to_string())))?;
+    });
+
+    let extract_res = tokio::select! {
+        res = extract_handle => res.map_err(|e| ZipstreamError::Io(io::Error::other(e.to_string())))?,
+        _ = wait_cancelled(cancel.clone()) => {
+            producer.abort();
+            return Err(ZipstreamError::Interrupted);
+        }
+    };
 
     producer.abort();
     extract_res
@@ -338,6 +360,9 @@ fn extract_from_reader<R: Read>(
             let _ = fs::remove_file(&dest_path);
             tracker.mark_complete(&dest_path);
             cleanup_staging(&staging_dir);
+            if *cancel.borrow() {
+                return Err(ZipstreamError::Interrupted);
+            }
             return Err(err);
         }
         writer.flush()?;

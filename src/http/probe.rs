@@ -1,7 +1,9 @@
 use reqwest::header::{CONTENT_DISPOSITION, CONTENT_RANGE, RANGE};
 use reqwest::{Client, Response, StatusCode};
+use tokio::sync::watch;
 
 use crate::error::ZipstreamError;
+use crate::http::range::wait_cancelled;
 
 #[derive(Debug)]
 pub enum ProbeOutcome {
@@ -30,17 +32,18 @@ pub async fn probe_url(
     client: &Client,
     url: &str,
     allow_range: bool,
+    cancel: &watch::Receiver<bool>,
 ) -> Result<ProbeOutcome, ZipstreamError> {
     if !allow_range {
-        return open_plain_stream(client, url).await;
+        return open_plain_stream(client, url, cancel).await;
     }
 
-    let resp = client
-        .get(url)
-        .header(RANGE, "bytes=0-0")
-        .send()
-        .await
-        .map_err(|e| ZipstreamError::Network(e.to_string()))?;
+    let resp = tokio::select! {
+        r = client.get(url).header(RANGE, "bytes=0-0").send() => {
+            r.map_err(|e| ZipstreamError::Network(e.to_string()))?
+        }
+        _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
+    };
 
     let status = resp.status();
     let final_url = resp.url().to_string();
@@ -53,7 +56,10 @@ pub async fn probe_url(
                 && total_size >= 22
             {
                 // Drain/drop tiny 1-byte probe body so connection can be reused cleanly
-                let _ = resp.bytes().await;
+                let _ = tokio::select! {
+                    b = resp.bytes() => b.ok(),
+                    _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
+                };
                 return Ok(ProbeOutcome::RangeSupported {
                     final_url,
                     total_size,
@@ -62,7 +68,7 @@ pub async fn probe_url(
             }
             // Unknown total length (`/*`) or tiny archive -> fall back to plain GET
             drop(resp);
-            open_plain_stream(client, &final_url).await
+            open_plain_stream(client, &final_url, cancel).await
         }
         StatusCode::OK => {
             // Server ignored Range header and sent the full stream — reuse it immediately!
@@ -78,7 +84,7 @@ pub async fn probe_url(
         | StatusCode::RANGE_NOT_SATISFIABLE
         | StatusCode::NOT_IMPLEMENTED => {
             drop(resp);
-            open_plain_stream(client, url).await
+            open_plain_stream(client, url, cancel).await
         }
         other => Err(ZipstreamError::HttpStatus {
             status: other.as_u16(),
@@ -87,12 +93,15 @@ pub async fn probe_url(
     }
 }
 
-async fn open_plain_stream(client: &Client, url: &str) -> Result<ProbeOutcome, ZipstreamError> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| ZipstreamError::Network(e.to_string()))?;
+async fn open_plain_stream(
+    client: &Client,
+    url: &str,
+    cancel: &watch::Receiver<bool>,
+) -> Result<ProbeOutcome, ZipstreamError> {
+    let resp = tokio::select! {
+        r = client.get(url).send() => r.map_err(|e| ZipstreamError::Network(e.to_string()))?,
+        _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
+    };
 
     let status = resp.status();
     if status != StatusCode::OK {

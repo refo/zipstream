@@ -888,5 +888,155 @@ async fn encrypted_zip_returns_exit_3() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deflate_chunk_failure_does_not_deadlock() {
+    // > 36 MB incompressible Deflate file (> 8 chunks of 4 MB) so window_sem fills up
+    let big_deflate = pseudo_random_bytes(37 * 1024 * 1024, 0x9988_7766_5544_3322);
+    let zip_bytes = Arc::new(build_zip(
+        &[("big.bin", &big_deflate, CompressionMethod::Deflated, None)],
+        false,
+    ));
+
+    // Custom handler: allow probe, tail/CD, LFH prefix, and chunks 1..N, but ALWAYS fail chunk 0!
+    let data_for_srv = zip_bytes.clone();
+    let app = Router::new().route(
+        "/archive.zip",
+        any(move |headers: HeaderMap| {
+            let data = data_for_srv.clone();
+            async move {
+                let rh = headers
+                    .get(header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let total = data.len();
+                let (start, end) = parse_range(rh, total);
+                // Chunk 0 of payload starts right after LFH (~37 bytes) and is 4 MB long
+                if start > 0 && start < 1024 && (end - start + 1) >= 1024 * 1024 {
+                    return Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(Body::empty())
+                        .unwrap();
+                }
+                let slice = data[start..=end].to_vec();
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                    .header(header::CONTENT_LENGTH, slice.len().to_string())
+                    .body(Body::from(slice))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let started = std::time::Instant::now();
+    let out = bin_cmd()
+        .args([
+            &format!("http://{addr}/archive.zip"),
+            "-o",
+            tmp.path().to_str().unwrap(),
+            "-j",
+            "4",
+            "--retries",
+            "0",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        started.elapsed().as_secs() < 10,
+        "deflate chunk failure deadlocked or took too long"
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!tmp.path().join("big.bin").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sigint_exits_promptly_and_cleans_partial_files() {
+    let big_store = pseudo_random_bytes(10 * 1024 * 1024, 0x1111_2222_3333_4444);
+    let zip_bytes = Arc::new(build_zip(
+        &[("movie.mkv", &big_store, CompressionMethod::Stored, None)],
+        false,
+    ));
+
+    // Serve probe + EOCD/CD + LFH normally, then stall chunk requests forever
+    let data_for_srv = zip_bytes.clone();
+    let app = Router::new().route(
+        "/archive.zip",
+        any(move |headers: HeaderMap| {
+            let data = data_for_srv.clone();
+            async move {
+                let rh = headers
+                    .get(header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                let total = data.len();
+                let (start, end) = parse_range(rh, total);
+                let len = end - start + 1;
+                if len >= 1024 * 1024 {
+                    // Stall indefinitely to simulate a hung CDN socket
+                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                }
+                let slice = data[start..=end].to_vec();
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                    .header(header::CONTENT_LENGTH, slice.len().to_string())
+                    .body(Body::from(slice))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = bin_cmd()
+        .args([
+            &format!("http://{addr}/archive.zip"),
+            "-o",
+            tmp.path().to_str().unwrap(),
+            "-j",
+            "4",
+        ])
+        .spawn()
+        .unwrap();
+
+    // Wait briefly until zipstream has created the preallocated file and is stalled on chunks
+    let target_file = tmp.path().join("movie.mkv");
+    for _ in 0..40 {
+        if target_file.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let pid = child.id().to_string();
+    let _ = Command::new("kill").args(["-INT", &pid]).status();
+
+    let started = std::time::Instant::now();
+    let status = child.wait().unwrap();
+    assert!(
+        started.elapsed().as_secs() < 3,
+        "SIGINT did not exit promptly"
+    );
+    assert_eq!(status.code(), Some(130));
+    assert!(
+        !target_file.exists(),
+        "partial file should be cleaned up on SIGINT"
+    );
+}
+
 #[allow(dead_code)]
 fn _assert_map_helper(_m: HashMap<String, Vec<u8>>, _p: &Path) {}

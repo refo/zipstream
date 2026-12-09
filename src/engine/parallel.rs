@@ -17,7 +17,9 @@ use crate::error::ZipstreamError;
 use crate::fs_util::{
     PartialFileTracker, apply_metadata, matches_existing_size, preallocate_file, write_all_at,
 };
-use crate::http::range::{fetch_range_bytes, is_retryable, open_range_stream, wait_cancelled};
+use crate::http::range::{
+    fetch_range_bytes, fetch_range_bytes_progress, is_retryable, open_range_stream, wait_cancelled,
+};
 use crate::path::{
     PathFilter, StripMode, WrapMode, allocate_wrapper_dir, compute_auto_strip_depth,
     has_multiple_roots, is_bad_filename, normalize_entry_path, now_unix_seconds,
@@ -324,56 +326,84 @@ pub async fn run_parallel_range(
 
     let jobs_sem = Arc::new(Semaphore::new(config.jobs));
 
-    // 3a. Execute coalesced batches concurrently (up to `jobs` in flight)
+    // 3a. Execute coalesced batches concurrently (up to `jobs` in flight), fail-fast + cancellable
     if !batches.is_empty() {
         let mut set: JoinSet<Result<(), ZipstreamError>> = JoinSet::new();
-        for (start, end_incl, files) in batches {
-            if *cancel.borrow() {
-                set.abort_all();
-                return Err(ZipstreamError::Interrupted);
+        let mut batch_iter = batches.into_iter().peekable();
+
+        loop {
+            if batch_iter.peek().is_none() && set.is_empty() {
+                break;
             }
-            let permit = tokio::select! {
-                p = jobs_sem.clone().acquire_owned() => p.map_err(|_| ZipstreamError::Interrupted)?,
-                _ = wait_cancelled(cancel.clone()) => {
-                    set.abort_all();
-                    return Err(ZipstreamError::Interrupted);
+
+            if batch_iter.peek().is_some() {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(cancel.clone()) => {
+                        set.abort_all();
+                        return Err(ZipstreamError::Interrupted);
+                    }
+                    Some(res) = set.join_next(), if !set.is_empty() => {
+                        match res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(err)) => {
+                                set.abort_all();
+                                return Err(err);
+                            }
+                            Err(join_err) => {
+                                set.abort_all();
+                                return Err(ZipstreamError::Io(io::Error::other(join_err.to_string())));
+                            }
+                        }
+                    }
+                    permit = jobs_sem.clone().acquire_owned() => {
+                        let permit = permit.map_err(|_| ZipstreamError::Interrupted)?;
+                        let (start, end_incl, files) = batch_iter.next().unwrap();
+                        let client = range_client.clone();
+                        let url = final_url.to_string();
+                        let retries = config.retries;
+                        let progress = progress.clone();
+                        let tracker = tracker.clone();
+                        let cancel = cancel.clone();
+
+                        set.spawn(async move {
+                            let _permit = permit;
+                            process_coalesced_batch(
+                                &client,
+                                &url,
+                                start,
+                                end_incl,
+                                files,
+                                retries,
+                                progress,
+                                tracker,
+                                cancel,
+                            )
+                            .await
+                        });
+                    }
                 }
-            };
-
-            let client = range_client.clone();
-            let url = final_url.to_string();
-            let retries = config.retries;
-            let progress = progress.clone();
-            let tracker = tracker.clone();
-            let cancel = cancel.clone();
-
-            set.spawn(async move {
-                let _permit = permit;
-                process_coalesced_batch(
-                    &client,
-                    &url,
-                    start,
-                    end_incl,
-                    files,
-                    retries,
-                    progress,
-                    tracker,
-                    cancel,
-                )
-                .await
-            });
-        }
-
-        while let Some(res) = set.join_next().await {
-            match res {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    set.abort_all();
-                    return Err(err);
-                }
-                Err(join_err) => {
-                    set.abort_all();
-                    return Err(ZipstreamError::Io(io::Error::other(join_err.to_string())));
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = wait_cancelled(cancel.clone()) => {
+                        set.abort_all();
+                        return Err(ZipstreamError::Interrupted);
+                    }
+                    res = set.join_next() => {
+                        match res {
+                            Some(Ok(Ok(()))) => {}
+                            Some(Ok(Err(err))) => {
+                                set.abort_all();
+                                return Err(err);
+                            }
+                            Some(Err(join_err)) => {
+                                set.abort_all();
+                                return Err(ZipstreamError::Io(io::Error::other(join_err.to_string())));
+                            }
+                            None => break,
+                        }
+                    }
                 }
             }
         }
@@ -627,57 +657,90 @@ async fn extract_large_store(
     let num_chunks = total_len.div_ceil(CHUNK_SIZE) as usize;
     let sem = Arc::new(Semaphore::new(jobs.max(1)));
     let mut set: JoinSet<Result<(usize, u32, u64), ZipstreamError>> = JoinSet::new();
-
-    for idx in 0..num_chunks {
-        let rel_start = idx as u64 * CHUNK_SIZE;
-        let chunk_len = (total_len - rel_start).min(CHUNK_SIZE);
-        let abs_start = data_offset + rel_start;
-        let abs_end = abs_start + chunk_len - 1;
-
-        let permit = tokio::select! {
-            p = sem.clone().acquire_owned() => p.map_err(|_| ZipstreamError::Interrupted)?,
-            _ = wait_cancelled(cancel.clone()) => {
-                set.abort_all();
-                return Err(ZipstreamError::Interrupted);
-            }
-        };
-
-        let client = client.clone();
-        let url = url.to_string();
-        let file = shared_file.clone();
-        let progress = progress.clone();
-        let cancel = cancel.clone();
-
-        set.spawn(async move {
-            let _permit = permit;
-            download_store_chunk(
-                &client,
-                &url,
-                abs_start,
-                abs_end,
-                rel_start,
-                chunk_len,
-                file,
-                retries,
-                progress,
-                cancel,
-            )
-            .await
-            .map(|crc| (idx, crc, chunk_len))
-        });
-    }
-
     let mut results: Vec<(usize, u32, u64)> = Vec::with_capacity(num_chunks);
-    while let Some(res) = set.join_next().await {
-        match res {
-            Ok(Ok(item)) => results.push(item),
-            Ok(Err(err)) => {
-                set.abort_all();
-                return Err(err);
+    let mut next_idx = 0usize;
+
+    loop {
+        if next_idx >= num_chunks && set.is_empty() {
+            break;
+        }
+
+        if next_idx < num_chunks {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel.clone()) => {
+                    set.abort_all();
+                    return Err(ZipstreamError::Interrupted);
+                }
+                Some(res) = set.join_next(), if !set.is_empty() => {
+                    match res {
+                        Ok(Ok(item)) => results.push(item),
+                        Ok(Err(err)) => {
+                            set.abort_all();
+                            return Err(err);
+                        }
+                        Err(join_err) => {
+                            set.abort_all();
+                            return Err(ZipstreamError::Io(io::Error::other(join_err.to_string())));
+                        }
+                    }
+                }
+                permit = sem.clone().acquire_owned() => {
+                    let permit = permit.map_err(|_| ZipstreamError::Interrupted)?;
+                    let idx = next_idx;
+                    next_idx += 1;
+
+                    let rel_start = idx as u64 * CHUNK_SIZE;
+                    let chunk_len = (total_len - rel_start).min(CHUNK_SIZE);
+                    let abs_start = data_offset + rel_start;
+                    let abs_end = abs_start + chunk_len - 1;
+
+                    let client = client.clone();
+                    let url = url.to_string();
+                    let file = shared_file.clone();
+                    let progress = progress.clone();
+                    let cancel = cancel.clone();
+
+                    set.spawn(async move {
+                        let _permit = permit;
+                        download_store_chunk(
+                            &client,
+                            &url,
+                            abs_start,
+                            abs_end,
+                            rel_start,
+                            chunk_len,
+                            file,
+                            retries,
+                            progress,
+                            cancel,
+                        )
+                        .await
+                        .map(|crc| (idx, crc, chunk_len))
+                    });
+                }
             }
-            Err(join_err) => {
-                set.abort_all();
-                return Err(ZipstreamError::Io(io::Error::other(join_err.to_string())));
+        } else {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel.clone()) => {
+                    set.abort_all();
+                    return Err(ZipstreamError::Interrupted);
+                }
+                res = set.join_next() => {
+                    match res {
+                        Some(Ok(Ok(item))) => results.push(item),
+                        Some(Ok(Err(err))) => {
+                            set.abort_all();
+                            return Err(err);
+                        }
+                        Some(Err(join_err)) => {
+                            set.abort_all();
+                            return Err(ZipstreamError::Io(io::Error::other(join_err.to_string())));
+                        }
+                        None => break,
+                    }
+                }
             }
         }
     }
@@ -769,9 +832,12 @@ async fn stream_store_chunk_once(
     progress: &Arc<Progress>,
     cancel: &watch::Receiver<bool>,
 ) -> Result<u32, ZipstreamError> {
+    const WRITE_FLUSH_THRESHOLD: usize = 256 * 1024;
     let mut resp = open_range_stream(client, url, abs_start, abs_end, retries, cancel).await?;
     let mut hasher = Hasher::new();
     let mut written: u64 = 0;
+    let mut write_buf = Vec::with_capacity(WRITE_FLUSH_THRESHOLD);
+    let mut buf_file_offset = file_offset;
 
     while let Some(piece) = tokio::select! {
         c = resp.chunk() => c.map_err(|e| ZipstreamError::Network(e.to_string()))?,
@@ -787,14 +853,28 @@ async fn stream_store_chunk_once(
             ));
         }
         hasher.update(&piece);
-        let f_ref = file.clone();
-        let pos = file_offset + written;
+        write_buf.extend_from_slice(&piece);
         let len = piece.len() as u64;
-        tokio::task::spawn_blocking(move || write_all_at(&f_ref, pos, &piece))
-            .await
-            .map_err(|e| ZipstreamError::Io(io::Error::other(e.to_string())))??;
         written = next_written;
         progress.add_bytes(len);
+
+        if write_buf.len() >= WRITE_FLUSH_THRESHOLD {
+            let to_write = std::mem::replace(&mut write_buf, Vec::with_capacity(WRITE_FLUSH_THRESHOLD));
+            let pos = buf_file_offset;
+            buf_file_offset += to_write.len() as u64;
+            let f_ref = file.clone();
+            tokio::task::spawn_blocking(move || write_all_at(&f_ref, pos, &to_write))
+                .await
+                .map_err(|e| ZipstreamError::Io(io::Error::other(e.to_string())))??;
+        }
+    }
+
+    if !write_buf.is_empty() {
+        let pos = buf_file_offset;
+        let f_ref = file.clone();
+        tokio::task::spawn_blocking(move || write_all_at(&f_ref, pos, &write_buf))
+            .await
+            .map_err(|e| ZipstreamError::Io(io::Error::other(e.to_string())))??;
     }
 
     if written != expected_len {
@@ -832,7 +912,6 @@ async fn extract_large_deflate(
     let (tx, mut rx) = mpsc::unbounded_channel::<(usize, Bytes, OwnedSemaphorePermit)>();
 
     // Consumer: reorders compressed chunks and inflates sequentially on a blocking thread
-    let progress_consumer = progress.clone();
     let cancel_consumer = cancel.clone();
     let consumer_handle = tokio::task::spawn_blocking(move || -> Result<u32, ZipstreamError> {
         let file = File::create(&out_path)?;
@@ -852,6 +931,9 @@ async fn extract_large_deflate(
                 ready
             } else {
                 let Some((idx, data, permit)) = rx.blocking_recv() else {
+                    if *cancel_consumer.borrow() {
+                        return Err(ZipstreamError::Interrupted);
+                    }
                     return Err(ZipstreamError::Network(
                         "compressed chunk producer closed prematurely".into(),
                     ));
@@ -894,7 +976,6 @@ async fn extract_large_deflate(
                 }
             }
 
-            progress_consumer.add_bytes(chunk.len() as u64);
             next_idx += 1;
             // `_permit` drops here, unblocking the next Range downloader!
         }
@@ -924,54 +1005,110 @@ async fn extract_large_deflate(
         Ok(hasher.finalize())
     });
 
-    // Producers: fetch compressed chunks concurrently, bounded by `window_sem`
+    // Producers: deadlock-free coordinator that polls `producers.join_next()` concurrently
+    // while acquiring `window_sem` permits, so any failed chunk aborts immediately instead
+    // of deadlocking behind `reorder`.
     let mut producers: JoinSet<Result<(), ZipstreamError>> = JoinSet::new();
-    for idx in 0..num_chunks {
-        let permit = tokio::select! {
-            p = window_sem.clone().acquire_owned() => p.map_err(|_| ZipstreamError::Interrupted)?,
-            _ = wait_cancelled(cancel.clone()) => {
-                producers.abort_all();
-                return Err(ZipstreamError::Interrupted);
+    let mut next_spawn = 0usize;
+
+    loop {
+        if (next_spawn >= num_chunks || tx.is_closed()) && producers.is_empty() {
+            break;
+        }
+
+        if next_spawn < num_chunks && !tx.is_closed() {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel.clone()) => {
+                    producers.abort_all();
+                    drop(tx);
+                    return Err(ZipstreamError::Interrupted);
+                }
+                Some(res) = producers.join_next(), if !producers.is_empty() => {
+                    match res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            producers.abort_all();
+                            drop(tx);
+                            return Err(err);
+                        }
+                        Err(join_err) => {
+                            producers.abort_all();
+                            drop(tx);
+                            return Err(ZipstreamError::Io(io::Error::other(join_err.to_string())));
+                        }
+                    }
+                }
+                permit = window_sem.clone().acquire_owned() => {
+                    let permit = permit.map_err(|_| ZipstreamError::Interrupted)?;
+                    if tx.is_closed() {
+                        drop(permit);
+                        break;
+                    }
+                    let idx = next_spawn;
+                    next_spawn += 1;
+
+                    let rel_start = idx as u64 * CHUNK_SIZE;
+                    let chunk_len = (total_len - rel_start).min(CHUNK_SIZE);
+                    let abs_start = data_offset + rel_start;
+                    let abs_end = abs_start + chunk_len - 1;
+
+                    let client = client.clone();
+                    let url = url.to_string();
+                    let tx = tx.clone();
+                    let progress = progress.clone();
+                    let cancel = cancel.clone();
+
+                    producers.spawn(async move {
+                        let bytes = fetch_range_bytes_progress(
+                            &client,
+                            &url,
+                            abs_start,
+                            abs_end,
+                            retries,
+                            Some(&progress),
+                            &cancel,
+                        )
+                        .await?;
+                        // Transfer permit ownership to consumer so memory stays bounded until decompressed
+                        let _ = tx.send((idx, bytes, permit));
+                        Ok(())
+                    });
+                }
             }
-        };
-
-        let rel_start = idx as u64 * CHUNK_SIZE;
-        let chunk_len = (total_len - rel_start).min(CHUNK_SIZE);
-        let abs_start = data_offset + rel_start;
-        let abs_end = abs_start + chunk_len - 1;
-
-        let client = client.clone();
-        let url = url.to_string();
-        let tx = tx.clone();
-        let cancel = cancel.clone();
-
-        producers.spawn(async move {
-            let bytes =
-                fetch_range_bytes(&client, &url, abs_start, abs_end, retries, &cancel).await?;
-            // Transfer permit ownership to consumer so memory stays bounded until decompressed
-            let _ = tx.send((idx, bytes, permit));
-            Ok(())
-        });
-    }
-    drop(tx);
-
-    while let Some(res) = producers.join_next().await {
-        match res {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                producers.abort_all();
-                return Err(err);
-            }
-            Err(join_err) => {
-                producers.abort_all();
-                return Err(ZipstreamError::Io(io::Error::other(join_err.to_string())));
+        } else {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(cancel.clone()) => {
+                    producers.abort_all();
+                    drop(tx);
+                    return Err(ZipstreamError::Interrupted);
+                }
+                res = producers.join_next() => {
+                    match res {
+                        Some(Ok(Ok(()))) => {}
+                        Some(Ok(Err(err))) => {
+                            producers.abort_all();
+                            drop(tx);
+                            return Err(err);
+                        }
+                        Some(Err(join_err)) => {
+                            producers.abort_all();
+                            drop(tx);
+                            return Err(ZipstreamError::Io(io::Error::other(join_err.to_string())));
+                        }
+                        None => break,
+                    }
+                }
             }
         }
     }
+    drop(tx);
 
-    let actual_crc = consumer_handle
-        .await
-        .map_err(|e| ZipstreamError::Io(io::Error::other(e.to_string())))??;
+    let actual_crc = tokio::select! {
+        res = consumer_handle => res.map_err(|e| ZipstreamError::Io(io::Error::other(e.to_string())))??,
+        _ = wait_cancelled(cancel.clone()) => return Err(ZipstreamError::Interrupted),
+    };
 
     if expected_crc != 0 && actual_crc != expected_crc {
         let _ = fs::remove_file(&f.dest_path);
