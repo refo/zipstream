@@ -5,7 +5,7 @@ A fast, low-resource CLI tool that downloads and extracts ZIP archives in a sing
 ## Features
 
 - **Automatic download acceleration** — probes with a single zero-waste `GET` (`Range: bytes=0-0`):
-  - **Parallel Range mode** (when the server supports byte ranges): reads the Central Directory from the tail, coalesces small adjacent files into ~4 MB Range batches, and splits large files (`>= 8 MB`) into parallel chunks across separate TCP connections.
+  - **Parallel Range mode** (when the server supports byte ranges): reads the Central Directory from the tail, coalesces small adjacent files into ~4 MB Range batches, splits large Store entries into adaptive segments (up to 96 MB) across separate TCP connections with resumable retries, and automatically steps down concurrency on HTTP `429`.
   - **Pipelined Streaming fallback** (when the server ignores/rejects `Range` or streams chunked responses): reuses the already-open HTTP response in a bounded async-read → SIMD-decompress → buffered-write pipeline.
 - **Low, bounded resource usage** — fixed memory ceiling (~16–32 MB regardless of archive size), preallocated disk writes, SIMD Deflate (`zlib-rs`), and hardware-accelerated CRC32 (`crc32fast` with parallel `combine()`).
 - **Store & Deflate + Zip64 + Data Descriptors** — full support for streaming bit-3 data descriptors (`compressed_size = 0`) and Zip64 archives.
@@ -84,6 +84,7 @@ zipstream <url> [options]
 | `-l, --list` | List archive entries and sizes without extracting |
 | `--dry-run` | Print resolved output paths without writing files |
 | `--json` | Output progress as NDJSON to stderr |
+| `-v, --verbose` | Print verbose diagnostic logs to stderr (ranges, segments, timings) |
 | `-h, --help` | Show help |
 | `-V, --version` | Show version |
 
