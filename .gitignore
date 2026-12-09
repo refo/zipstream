@@ -1,2 +1,2 @@
-.zig-cache/
-zig-out/
+/target
+.DS_Store

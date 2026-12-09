@@ -9,39 +9,83 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rust_target: x86_64-unknown-linux-musl
+            asset_target: x86_64-linux
+            archive: tar.gz
+            bin: zipstream
+          - os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-musl
+            asset_target: aarch64-linux
+            archive: tar.gz
+            bin: zipstream
+          - os: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            asset_target: x86_64-macos
+            archive: tar.gz
+            bin: zipstream
+          - os: macos-latest
+            rust_target: aarch64-apple-darwin
+            asset_target: aarch64-macos
+            archive: tar.gz
+            bin: zipstream
+          - os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            asset_target: x86_64-windows
+            archive: zip
+            bin: zipstream.exe
+
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: mlugg/setup-zig@v2
+      - name: Install musl tools (Linux)
+        if: startsWith(matrix.os, 'ubuntu')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          version: 0.15.2
+          targets: ${{ matrix.rust_target }}
 
-      - name: Build all targets
-        run: |
-          declare -a targets=(
-            "x86_64-linux"
-            "aarch64-linux"
-            "x86_64-macos"
-            "aarch64-macos"
-            "x86_64-windows"
-          )
-          for target in "${targets[@]}"; do
-            echo "Building $target..."
-            zig build -Dtarget=$target -Doptimize=ReleaseSmall --prefix zig-out/$target
-          done
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.rust_target }}
 
-      - name: Package archives
+      - name: Package archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
         run: |
           mkdir -p dist
           tag="${GITHUB_REF_NAME}"
+          tar -czf "dist/zipstream-${tag}-${{ matrix.asset_target }}.tar.gz" \
+            -C "target/${{ matrix.rust_target }}/release" "${{ matrix.bin }}"
 
-          for target in x86_64-linux aarch64-linux x86_64-macos aarch64-macos; do
-            tar -czf "dist/zipstream-${tag}-${target}.tar.gz" -C "zig-out/${target}/bin" zipstream
-          done
+      - name: Package archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $tag = $env:GITHUB_REF_NAME
+          Compress-Archive -Path "target\${{ matrix.rust_target }}\release\${{ matrix.bin }}" `
+            -DestinationPath "dist\zipstream-${tag}-${{ matrix.asset_target }}.zip"
 
-          zip -j "dist/zipstream-${tag}-x86_64-windows.zip" "zig-out/x86_64-windows/bin/zipstream.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.asset_target }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Create release
         uses: softprops/action-gh-release@v2
