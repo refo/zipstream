@@ -19,12 +19,14 @@ jobs:
             asset_target: x86_64-linux
             archive: tar.gz
             bin: zipstream
+            cc: musl-gcc
           - os: ubuntu-24.04-arm
             rust_target: aarch64-unknown-linux-musl
             asset_target: aarch64-linux
             archive: tar.gz
             bin: zipstream
-          - os: macos-15-intel
+            cc: musl-gcc
+          - os: macos-latest
             rust_target: x86_64-apple-darwin
             asset_target: x86_64-macos
             archive: tar.gz
@@ -53,6 +55,9 @@ jobs:
           targets: ${{ matrix.rust_target }}
 
       - name: Build release binary
+        env:
+          CC_x86_64_unknown_linux_musl: ${{ matrix.cc }}
+          CC_aarch64_unknown_linux_musl: ${{ matrix.cc }}
         run: cargo build --release --locked --target ${{ matrix.rust_target }}
 
       - name: Package archive (Unix)
